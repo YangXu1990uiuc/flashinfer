@@ -15,7 +15,11 @@ its class (``cudnnGraphNotSupportedError``); that surfaces as :class:`BatchInvar
 since a fallback would mix two classes in one model.
 
 Supported: fp16 / bf16 queries and output of one dtype over a KV cache of that dtype; causal (bottom-right) with an optional
-left window, or non-causal; LSE (base 2 or e, ``NH`` / ``HN``); sinks; any page size; ``NHD`` / ``HND``; GQA. Head dims are
+left window, or non-causal; on SM100 / SM103 a custom mask with an optional left window ANDed in (paged K / V over any
+query lengths, run as padded dense queries -- under ``use_cuda_graph=True`` up to the first plan's query rows per request
+--, ragged K / V of one query and KV length; a key a row's mask hides enters its P V with weight +0, so it must hold finite
+K / V unless its page lies wholly before the window); LSE (base 2 or e, ``NH`` / ``HN``); sinks; any page size; ``NHD`` /
+``HND``; GQA. Head dims are
 cuDNN's: 64 and 128 everywhere, 256 on SM90 and SM100 / SM103; SM107, SM120 and SM121 serve
 64 and 128 without custom masks, over fp16 / bf16 KV caches (SM107 also the per-tensor fp8 cache below). On SM90 / SM100 / SM103 at head dims 64 and 128, also low-bit KV
 caches that cuDNN widens exactly into its 16-bit MMA: fp8 (e4m3 / e5m2) with per-tensor ``k_scale`` / ``v_scale``; NVFP4
@@ -109,13 +113,16 @@ def available(device: torch.device) -> bool:
 _SPLIT_REFUSED: set = set()
 
 
-def _key_mask_words(custom_mask, packed, q_lens, kv_lens, Bc, Sq, Skv, dev):
+def _key_mask_words(custom_mask, packed, q_lens, kv_lens, Bc, Sq, Skv, dev, window=-1):
     """cuDNN-FE's key_mask from FlashInfer's custom mask: int32 words (Bc, 1, Sq, W), W = ceil(Skv / 128) * 4; row (b, s)
     sees key k iff bit k % 32 of word k // 32 is set. ``custom_mask`` is the flat concatenation of each request's
     (q_len, kv_len) boolean mask, ``packed`` its ``segment_packbits(..., bitorder="little")`` form (each request's bits
-    padded to whole bytes). Padded requests and keys past kv_len stay zero."""
+    padded to whole bytes). ``window`` >= 0 ANDs the window in: row s of request b sees no key before
+    kv_len - q_len + s - window. Padded requests, rows past a request's q_len and keys past kv_len stay zero."""
     W = -(-Skv // 128) * 4
     B = q_lens.numel()
+    if B == 0:
+        return torch.zeros(Bc, 1, Sq, W, dtype=torch.int32, device=dev)
     bits_per_req = q_lens * kv_lens
     if packed is not None:
         base = (
@@ -139,14 +146,20 @@ def _key_mask_words(custom_mask, packed, q_lens, kv_lens, Bc, Sq, Skv, dev):
             "the concatenated (q_len, kv_len) mask of every request",
         )
     req = torch.arange(Bc * Sq) // Sq
-    live = req < B
-    reqc = req.clamp(max=max(B - 1, 0))
-    row_base = torch.where(
-        live, base[reqc] + (torch.arange(Bc * Sq) % Sq) * kv_lens[reqc], 0
-    ).to(dev, non_blocking=True)
+    pos = torch.arange(Bc * Sq) % Sq
+    reqc = req.clamp(max=B - 1)
+    live = (req < B) & (pos < q_lens[reqc])
+    row_base = torch.where(live, base[reqc] + pos * kv_lens[reqc], 0).to(
+        dev, non_blocking=True
+    )
     row_kv = torch.where(live, kv_lens[reqc], 0).to(dev, non_blocking=True)
+    row_lo = (
+        kv_lens[reqc] - q_lens[reqc] + pos - window
+        if window >= 0
+        else torch.zeros_like(pos)
+    ).to(dev, non_blocking=True)
     k = torch.arange(W * 32, device=dev, dtype=torch.int64)
-    visible = k[None, :] < row_kv[:, None]
+    visible = (k[None, :] < row_kv[:, None]) & (k[None, :] >= row_lo[:, None])
     idx = torch.where(visible, row_base[:, None] + k[None, :], 0)
     src = src.to(dev, non_blocking=True)
     if packed is not None:
@@ -356,6 +369,26 @@ def _pow2(n: int) -> int:
     return 1 << max(int(n) - 1, 0).bit_length()
 
 
+def _padded_q_rows(longest: int, head_dim: int) -> int:
+    """The query rows per request of a padded masked batch: a power of two at D64 / D128, so that a serving loop reuses a
+    handful of graphs; the longest request's rows at D256, whose masked plans bound the rows per KV head."""
+    longest = max(int(longest), 1)
+    return _pow2(longest) if head_dim <= 128 else longest
+
+
+def _padded_rows_map(q_lens, qo_host, Sq: int, capacity: Optional[int] = None):
+    """int64 row of each packed query row in the padded batch: row j of request b at b * Sq + j. ``capacity``: the length
+    of a use_cuda_graph=True map, whose rows past the plan's go to distinct scratch rows from len(q_lens) * Sq on (no two
+    rows share a staging row, so the scatter is deterministic)."""
+    total = int(qo_host[-1])
+    req = torch.repeat_interleave(torch.arange(q_lens.numel()), q_lens)
+    rows = req * Sq + torch.arange(total) - qo_host[req]
+    if capacity is None:
+        return rows
+    spare = q_lens.numel() * Sq + torch.arange(total, capacity)
+    return torch.cat([rows, spare])
+
+
 class CudnnBatchInvariantAttention:
     """One instance per wrapper, with the interface of :class:`BatchInvariantAttention` that the wrappers call."""
 
@@ -432,6 +465,9 @@ class CudnnBatchInvariantAttention:
         self.graph = bool(use_cuda_graph)
         self._caps: Optional[dict] = None
         self._fixed: Optional[dict] = None
+        # use_cuda_graph=True over a per-tensor scaled cache: the binary32 (k_scale, v_scale) of the first launch issued;
+        # cuDNN-FE binds them by value, so a captured launch replays them
+        self._frozen_scales: Optional[tuple] = None
 
     # ------------------------------------------------------------------ the wrappers' bookkeeping calls
     def reset_workspace(self, float_workspace_buffer: torch.Tensor) -> None:
@@ -734,12 +770,6 @@ class CudnnBatchInvariantAttention:
                 + " custom_mask_buf",
                 "a mask in every plan of a wrapper built with custom_mask_buf, and in none otherwise",
             )
-        if masked and window_left not in (None, -1):
-            raise unsupported(
-                CLASS,
-                f"window_left {window_left} with a custom mask",
-                "a custom mask without a window (the mask names every visible key)",
-            )
         if logits_soft_cap is not None and logits_soft_cap > 0:
             raise unsupported(
                 CLASS, f"logits_soft_cap {logits_soft_cap}", "no logits soft cap"
@@ -770,9 +800,10 @@ class CudnnBatchInvariantAttention:
             )
         if causal is None:  # fast_decode_plan keeps the mode of the wrapper's last plan
             causal = True if self._planned is None else self._planned["causal"]
-        # a custom mask replaces the causal mask: it names every visible key, prefix included
+        # a custom mask replaces the causal mask: it names every visible key, prefix included; a window ANDs with it (the
+        # key_mask words, and a band that lets the class skip the pages wholly before the window)
         causal = bool(causal) and not masked
-        if not causal and window_left >= 0:
+        if not causal and not masked and window_left >= 0:
             raise unsupported(
                 CLASS,
                 f"window_left {window_left} with causal=False",
@@ -937,23 +968,28 @@ class CudnnBatchInvariantAttention:
         # Equal query lengths (decode, multi-token decode, uniform prefill) run dense-Q: the class's KV-split placements
         # serve dense queries, and every layout of the class stores the same bits.
         dense = B > 0 and int(q_lens.min()) == int(q_lens.max()) > 0
-        if masked and not dense:
-            raise unsupported(
-                CLASS,
-                "a custom mask over requests of different query lengths",
-                "a custom mask over requests of one query length (cuDNN-FE serves key_mask over dense queries)",
-            )
         if self.kind == "ragged":  # Q and K / V must be all dense or all ragged
             dense = (
                 dense
                 and int(kv_host[0]) == 0
                 and int(kv_lens.min()) == int(kv_lens.max())
             )
+        # cuDNN-FE serves key_mask over dense queries: a masked batch of other shapes runs padded dense Q (request b's rows
+        # at b * Sq onwards of staging buffers that run() scatters q into and gathers out / LSE from)
+        padded = masked and not dense
+        if padded and self.kind == "ragged":
+            raise unsupported(
+                CLASS,
+                "a custom mask over ragged K / V of requests of different query or KV lengths",
+                "a paged KV cache, or requests of one query and KV length (cuDNN-FE serves key_mask over dense queries)",
+            )
         if dense:
             # decode: the batch is padded to a power of two (slots without rows, keys or pages; run() stages q / out through
             # padded buffers) so that a serving loop reuses one cuDNN graph per bucket instead of building one per batch size
             Bc = _pow2(B) if self.kind == "decode" and _PAD_DENSE_BATCH else B
             Sq = int(q_lens[0])
+        elif padded:
+            Bc, Sq = _pow2(max(B, 1)), _padded_q_rows(int(q_lens.max()) if B else 1, D)
         else:
             Bc, Sq = _pow2(max(B, 1)), _pow2(max(int(q_lens.max()) if B else 1, 1))
         # with cuDNN-FE binding a smaller batch, one graph serves a decode bucket (its full batch too) with no staging;
@@ -1007,7 +1043,19 @@ class CudnnBatchInvariantAttention:
             on_dev["table"] = t.view(Bc_, 1, Pmax, 1)
         if masked:
             on_dev["key_mask"] = _key_mask_words(
-                custom_mask, packed_custom_mask, q_lens, kv_lens, Bc, Sq, Skv, dev
+                custom_mask,
+                packed_custom_mask,
+                q_lens,
+                kv_lens,
+                Bc,
+                Sq,
+                Skv,
+                dev,
+                window_left,
+            )
+        if padded:
+            on_dev["rows_map"] = _padded_rows_map(q_lens, qo_host, Sq).to(
+                dev, non_blocking=True
             )
         null_rows = None
         if bool(null.any()):
@@ -1032,7 +1080,8 @@ class CudnnBatchInvariantAttention:
             "has_sinks": has_sinks,
             "Bc": Bc,
             "Sq": Sq,
-            "dense": dense,
+            "dense": dense or padded,
+            "stage_rows": Bc * Sq,
             "masked": masked,
             "override": override,
             "Skv": Skv,
@@ -1059,9 +1108,10 @@ class CudnnBatchInvariantAttention:
         mask=None,
     ) -> None:
         """``plan()`` of a ``use_cuda_graph=True`` wrapper: the first plan fixes the geometry (decode: dense-Q over the
-        batch and ``q_len_per_req``; prefill: THD over the slots and the row capacity; both: a page table as wide as the
-        page-index buffer) and allocates the device tables; every plan rewrites them in place with stream-ordered
-        copies, so a captured ``run()`` computes the batch of the last plan before the replay."""
+        batch and ``q_len_per_req``; prefill: THD over the slots and the row capacity; masked prefill: padded dense-Q
+        over the slots, as many query rows per request as the first plan's longest request, and the row capacity; all: a
+        page table as wide as the page-index buffer) and allocates the device tables; every plan rewrites them in place
+        with stream-ordered copies, so a captured ``run()`` computes the batch of the last plan before the replay."""
         caps = self._caps
         if caps is None:
             raise unsupported(
@@ -1083,22 +1133,23 @@ class CudnnBatchInvariantAttention:
                 f"{int(kv_host[-1])} pages over a page-index buffer of {caps['pages']}",
                 "the capacity of paged_kv_indices_buffer",
             )
-        if self.kind == "decode" or mask is not None:
-            # a masked prefill runs dense-Q (cuDNN-FE's key_mask): one query length per request, fixed at the first plan
-            if B and int(q_lens.min()) != int(q_lens.max()):
-                raise unsupported(
-                    CLASS,
-                    "a custom mask over requests of different query lengths",
-                    "a custom mask over requests of one query length (cuDNN-FE serves key_mask over dense queries)",
-                )
+        padded = mask is not None and self.kind != "decode"
+        if self.kind == "decode":
             fixed["Sq"] = int(q_lens[0]) if B else 1
         if self._fixed is None:
             Pmax = max(caps["pages"], 1)
-            if self.kind == "decode" or mask is not None:
+            stage_rows = None
+            if self.kind == "decode":
                 Bc, Sq, rows, dense = B, fixed["Sq"], B * fixed["Sq"], True
             else:
                 rows = caps["rows"] if caps["rows"] is not None else total
-                Bc, Sq, dense = B, _pow2(max(rows, 1)), False
+                if padded:
+                    # cuDNN-FE serves key_mask over dense queries: padded dense-Q, then scratch rows for a static q
+                    # buffer's rows past the plan's
+                    Sq = _padded_q_rows(int(q_lens.max()) if B else 1, fixed["D"])
+                    Bc, dense, stage_rows = B, True, B * Sq + rows
+                else:
+                    Bc, Sq, dense = B, _pow2(max(rows, 1)), False
             i32 = dict(dtype=torch.int32, device=dev)
             g = {
                 "seq_q": torch.zeros(Bc, 1, 1, 1, **i32),
@@ -1110,12 +1161,15 @@ class CudnnBatchInvariantAttention:
                 g["key_mask"] = torch.zeros(
                     Bc, 1, Sq, -(-Pmax * fixed["page"] // 128) * 4, **i32
                 )
+            if padded:
+                g["rows_map"] = torch.zeros(rows, dtype=torch.int64, device=dev)
             self._fixed = dict(
                 fixed,
                 Bc=Bc,
                 Sq=Sq,
                 Skv=Pmax * fixed["page"],
                 dense=dense,
+                stage_rows=stage_rows,
                 rows=rows,
                 Pmax=Pmax,
                 dev=g,
@@ -1138,6 +1192,13 @@ class CudnnBatchInvariantAttention:
                 f"{total} query rows over a capacity of {f['rows']}",
                 "max_total_num_rows (or the first plan's rows) of the use_cuda_graph=True wrapper",
             )
+        if padded and B and int(q_lens.max()) > f["Sq"]:
+            raise unsupported(
+                CLASS,
+                f"a request of {int(q_lens.max())} query rows with a custom mask after a first plan of {f['Sq']} rows per request",
+                "at most the query rows per request of the first plan with a custom mask on a use_cuda_graph=True wrapper "
+                "(the captured launch is of that padded batch)",
+            )
         g = f["dev"]
         nb = dict(non_blocking=True)
         g["seq_q"].view(-1).copy_(torch.where(null, 0, q_lens).to(torch.int32), **nb)
@@ -1152,7 +1213,7 @@ class CudnnBatchInvariantAttention:
             start = kv_host[:-1].to(dev, **nb)
             width = spans.to(dev, **nb)
             src = (start[:, None] + f["cols"][None, :]).clamp_(0, n - 1)
-            idx = kv_indices.to(dev)[:n]
+            idx = kv_indices.to(dev, **nb)[:n]
             table.copy_(
                 torch.where(f["cols"][None, :] < width[:, None], idx[src], 0).to(
                     torch.int32
@@ -1164,8 +1225,20 @@ class CudnnBatchInvariantAttention:
         if mask is not None:
             g["key_mask"].copy_(
                 _key_mask_words(
-                    mask[0], mask[1], q_lens, kv_lens, f["Bc"], f["Sq"], f["Skv"], dev
+                    mask[0],
+                    mask[1],
+                    q_lens,
+                    kv_lens,
+                    f["Bc"],
+                    f["Sq"],
+                    f["Skv"],
+                    dev,
+                    f["window"],
                 )
+            )
+        if padded:
+            g["rows_map"].copy_(
+                _padded_rows_map(q_lens, qo_host, f["Sq"], f["rows"]), **nb
             )
         f["null_mask"].copy_(rows_null, **nb)
         f["row_valid"].copy_(torch.arange(f["rows"]) < total, **nb)
@@ -1174,6 +1247,7 @@ class CudnnBatchInvariantAttention:
             Bc=f["Bc"],
             Sq=f["Sq"],
             dense=f["dense"],
+            stage_rows=f["stage_rows"],
             masked=f["masked"],
             Skv=f["Skv"],
             dev=g,
@@ -1299,6 +1373,15 @@ class CudnnBatchInvariantAttention:
             CLASS, scales, free=("k_scale", "v_scale") if per_tensor else ()
         )
         k_scale, v_scale = self._kv_scales(scales) if per_tensor else (1.0, 1.0)
+        bound = (_f32(k_scale), _f32(v_scale))
+        if self.graph and per_tensor and self._frozen_scales not in (None, bound):
+            raise unsupported(
+                CLASS,
+                f"run() of a use_cuda_graph=True wrapper with k_scale {k_scale} / v_scale {v_scale} after a first run() "
+                f"with {self._frozen_scales}",
+                "the k_scale / v_scale of the wrapper's first run(): cuDNN-FE binds them by value into the captured launch, "
+                "which a replay cannot change (build another wrapper for a cache with other per-tensor scales)",
+            )
         if window_left is not None and int(window_left) != p["window"]:
             raise unsupported(
                 CLASS,
@@ -1319,8 +1402,8 @@ class CudnnBatchInvariantAttention:
         if not q.is_contiguous():
             q = q.contiguous()  # the graph's Q layout is packed (T, H, D)
         # a captured prefill run() is on the q / out of the capture: the plan's rows are their first qo_indptr[-1] rows
-        thd_graph = p["graph"] and not p["dense"]
-        if thd_graph and q.dim() == 3 and T <= q.shape[0] <= p["rows"]:
+        static_rows = p["graph"] and (not p["dense"] or "rows_map" in p["dev"])
+        if static_rows and q.dim() == 3 and T <= q.shape[0] <= p["rows"]:
             T = q.shape[0]
         kv_dt = p["kv_dt"]
         if (
@@ -1416,10 +1499,13 @@ class CudnnBatchInvariantAttention:
             if return_lse
             else None
         )
-        if thd_graph and stats is not None:
+        if static_rows and stats is not None:
             stats.zero_()  # rows past the plan's stay zero in the transposed (HN) copy
         if T:
             self._execute(p, q, k, v, out3, stats, sinks, (k_scale, v_scale), sf)
+            if self.graph and per_tensor and self._frozen_scales is None:
+                # frozen by the first launch issued (an empty query issues none)
+                self._frozen_scales = bound
         mask = p.get("null_mask")
         if mask is not None:
             # use_cuda_graph=True decode: one launch for every plan masks the rows of padded slots
@@ -1448,7 +1534,8 @@ class CudnnBatchInvariantAttention:
             stats.mul_(_LOG2E)
         result = stats if lse_layout == "NH" else stats.t().contiguous()
         if lse is not None:
-            if thd_graph and lse_layout == "NH":  # no row beyond the plan's is written
+            if static_rows and lse_layout == "NH":
+                # no row beyond the plan's is written
                 lse.copy_(torch.where(p["row_valid"][:T, None], result, lse))
             else:
                 lse.copy_(result.view(lse.shape))
@@ -1609,12 +1696,19 @@ class CudnnBatchInvariantAttention:
             )  # the pool as the graph declares it, [pages, Hkv, page, D]
         staged = None
         overrides = None
+        rows_map = dev.get("rows_map")
         if p["dense"]:
             # dense Q / O / Stats are (B, H, S, D) operands of the graph's batch. A batch padded to its power of two binds
             # the caller's rows with shape overrides where cuDNN-FE runs a smaller batch, otherwise it runs through
-            # staging buffers whose padded rows (no query rows, keys or pages) the class never reads into a token
+            # staging buffers whose padded rows (no query rows, keys or pages) the class never reads into a token; a
+            # padded masked batch places each request's rows at its own offset (``rows_map``)
             Bc, Sq, Hq = p["Bc"], p["Sq"], p["Hq"]
-            if q.shape[0] != Bc * Sq and not override:
+            if rows_map is not None:
+                rows_map = rows_map[: q.shape[0]]
+                staged = (out, stats)
+                mapped = self._stage(q, stats is not None, p["stage_rows"], rows_map)
+                q, out, stats = (None if x is None else x[: Bc * Sq] for x in mapped)
+            elif q.shape[0] != Bc * Sq and not override:
                 staged = (out, stats)
                 q, out, stats = self._stage(q, stats is not None, Bc * Sq)
             Br = q.shape[0] // Sq
@@ -1674,7 +1768,17 @@ class CudnnBatchInvariantAttention:
             _SPLIT_REFUSED.add(base)
             self._graphs.pop(key, None)
             return self._execute(p, *args)
-        if staged is not None:
+        if staged is not None and rows_map is not None:
+            # the staging rows past the graph's batch are zeros: a static q buffer's rows past the plan's gather zeros
+            got = mapped[1].index_select(0, rows_map)
+            valid = p.get("row_valid")
+            if valid is not None:
+                # use_cuda_graph=True: no row beyond the plan's is written
+                got = torch.where(valid[: got.shape[0], None, None], got, staged[0])
+            staged[0].copy_(got)
+            if staged[1] is not None:
+                staged[1].copy_(mapped[2].index_select(0, rows_map))
+        elif staged is not None:
             rows = staged[0].shape[0]
             staged[0].copy_(
                 out.transpose(1, 2).reshape(-1, *staged[0].shape[1:])[:rows]
@@ -1684,20 +1788,32 @@ class CudnnBatchInvariantAttention:
                     stats.transpose(1, 2).reshape(-1, staged[1].shape[1])[:rows]
                 )
 
-    def _stage(self, q: torch.Tensor, with_stats: bool, rows: int):
-        """Padded copies of q (zero rows past the batch) and padded O / Stats outputs, kept per shape."""
-        key = (rows, *q.shape[1:], q.dtype, with_stats)
+    def _stage(
+        self,
+        q: torch.Tensor,
+        with_stats: bool,
+        rows: int,
+        rows_map: Optional[torch.Tensor] = None,
+    ):
+        """Padded copies of q and padded O / Stats outputs, kept per shape: q's rows at the front (zero rows past the
+        batch), or at ``rows_map`` (distinct rows; the outputs' rows are zero until the graph stores them)."""
+        mapped = rows_map is not None
+        key = (rows, *q.shape[1:], q.dtype, with_stats, mapped)
         buf = self._staging.get(key)
         if buf is None:
+            new = torch.zeros if mapped else torch.empty
             buf = (
                 torch.zeros(rows, *q.shape[1:], dtype=q.dtype, device=q.device),
-                torch.empty(rows, *q.shape[1:], dtype=q.dtype, device=q.device),
-                torch.empty(rows, q.shape[1], dtype=torch.float32, device=q.device)
+                new(rows, *q.shape[1:], dtype=q.dtype, device=q.device),
+                new(rows, q.shape[1], dtype=torch.float32, device=q.device)
                 if with_stats
                 else None,
             )
             self._staging[key] = buf
-        buf[0][: q.shape[0]].copy_(q)
+        if mapped:
+            buf[0].index_copy_(0, rows_map, q)
+        else:
+            buf[0][: q.shape[0]].copy_(q)
         return buf
 
     def _workspace(self, nbytes: int) -> torch.Tensor:
@@ -1794,6 +1910,15 @@ class CudnnBatchInvariantAttention:
             )
         if fmt == "nvfp4" and p["v_sf_swizzled"]:
             paging["block_descale_v_layout"] = "token_swizzle_4"
+        band = {}
+        if p["window"] >= 0:
+            band["diagonal_band_left_bound"] = p["window"] + 1
+            if p.get("masked", False):
+                # A window under a mask has no causal limit: a bottom-right band whose right bound passes every key. The mask
+                # words carry the window too; the band lets the class skip the pages wholly before it, which a sliding-window
+                # cache frees (a NaN there would reach O through a masked key's +0 weight).
+                band["diagonal_alignment"] = cudnn.diagonal_alignment.BOTTOM_RIGHT
+                band["diagonal_band_right_bound"] = Skv
         o, st = g.sdpa(
             q=nodes["q"],
             k=nodes["k"],
@@ -1805,7 +1930,7 @@ class CudnnBatchInvariantAttention:
             seq_len_q=nodes["seq_q"],
             seq_len_kv=nodes["seq_kv"],
             sink_token=nodes.get("sink"),
-            diagonal_band_left_bound=p["window"] + 1 if p["window"] >= 0 else None,
+            **band,
             **paging,
         )
         ot, oh = out.stride(0), out.stride(1)

@@ -1007,6 +1007,12 @@ def test_cuda_graph_low_bit_decode_follows_replans(kind):
             kv_lens,
             how,
         )
+    if kind != "th":
+        # cuDNN-FE binds the per-tensor scales by value into the captured launch: another scale raises
+        for name in ("k_scale", "v_scale"):
+            other = dict(run_kw, **{name: run_kw[name] * 2.0})
+            with pytest.raises(BatchInvariantUnsupportedError, match="first run"):
+                w.run(q, cache, out=out, lse=lse, return_lse=True, **other)
 
 
 def test_cuda_graph_prefill_wrapper_follows_replans():
@@ -1175,11 +1181,14 @@ def _assert_masked_reference(o, q, cache, pages, kv, mask):
 
 
 def _masked_prefill(q, cache, perm, q_len, kv_lens, d, dtype, **mask):
+    """An eager masked paged prefill; ``q_len``: one query length, or one per request."""
     w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
         _ws(), "NHD", backend="auto", batch_invariant=True
     )
     indptr, idx, last = _graph_tables(kv_lens, perm)
-    qo = torch.arange(len(kv_lens) + 1, dtype=torch.int32, device="cuda") * q_len
+    q_lens = [q_len] * len(kv_lens) if isinstance(q_len, int) else q_len
+    qo = torch.tensor([0, *q_lens], dtype=torch.int32, device="cuda").cumsum(0)
+    qo = qo.to(torch.int32)
     try:
         w.plan(
             qo, indptr, idx, last, H_Q, H_KV, d, _GRAPH_PAGE, q_data_type=dtype, **mask
@@ -1257,6 +1266,183 @@ def test_custom_mask_rows_are_batch_invariant_and_match_reference():
         )
 
 
+def _windowed(masks, q_lens, window):
+    """FlashInfer's window ANDed into each (q_len, kv_len) mask: row i sees no key before kv_len - q_len + i - window."""
+    out = []
+    for m, ql in zip(masks, q_lens, strict=True):
+        kv = m.shape[1]
+        lo = kv - ql + torch.arange(ql)[:, None] - window
+        out.append(m & (torch.arange(kv)[None, :] >= lo))
+    return out
+
+
+def _skip_unless_key_mask():
+    if (
+        torch.cuda.get_device_capability() not in _SM100_SM103
+        or not cudnn_class.sm100_key_mask()
+    ):
+        pytest.skip("cuDNN-FE's key_mask on SM100 / SM103")
+
+
+@pytest.mark.parametrize(
+    "d, q_lens",
+    [(128, [5, 2, 3, 40, 1]), (64, [5, 2, 3, 40, 1]), (256, [3, 1, 4, 2, 1])],
+)
+def test_custom_mask_over_requests_of_different_query_lengths(d, q_lens):
+    """Tree verify with a draft length per request (and, at D64 / D128, chunked prefill rows) runs padded dense queries:
+    each request's rows keep the bits of the request alone and of the packed mask, and match an fp32 reference. With
+    ``window_left`` the bits are those of the mask with the window ANDed in, and NaN pages wholly before the window
+    change none."""
+    _skip_unless_key_mask()
+    dtype, kv_lens = torch.bfloat16, [700, 33, 4096, 129, 2048]
+    cache, perm, q = _graph_pool(d, dtype, sum(q_lens))
+    masks = [
+        _tree_masks(ql, [kv], seed=7 + r)[0]
+        for r, (ql, kv) in enumerate(zip(q_lens, kv_lens, strict=True))
+    ]
+    flat = torch.cat([m.flatten() for m in masks]).cuda()
+    o, lse = _masked_prefill(
+        q, cache, perm, q_lens, kv_lens, d, dtype, custom_mask=flat
+    )
+    o_p, lse_p = _masked_prefill(
+        q,
+        cache,
+        perm,
+        q_lens,
+        kv_lens,
+        d,
+        dtype,
+        packed_custom_mask=_pack_little(masks),
+    )
+    assert torch.equal(o_p.view(torch.int16), o.view(torch.int16))
+    assert torch.equal(lse_p.view(torch.int32), lse.view(torch.int32))
+    window = 100
+    o_w, lse_w = _masked_prefill(
+        q, cache, perm, q_lens, kv_lens, d, dtype, custom_mask=flat, window_left=window
+    )
+    windowed = _windowed(masks, q_lens, window)
+    folded = torch.cat([m.flatten() for m in windowed]).cuda()
+    o_f, lse_f = _masked_prefill(
+        q, cache, perm, q_lens, kv_lens, d, dtype, custom_mask=folded
+    )
+    assert torch.equal(o_w.view(torch.int16), o_f.view(torch.int16))
+    assert torch.equal(lse_w.view(torch.int32), lse_f.view(torch.int32))
+    assert not torch.equal(o_w.view(torch.int16), o.view(torch.int16))
+    indptr, idx, _ = _graph_tables(kv_lens, perm)
+    # a sliding-window cache frees the pages wholly before a request's window: NaN there changes no row
+    stale = cache.clone()
+    for r, (ql, kv) in enumerate(zip(q_lens, kv_lens, strict=True)):
+        pages = idx[int(indptr[r]) : int(indptr[r + 1])]
+        stale[pages[: max(kv - ql - window, 0) // _GRAPH_PAGE].long()] = float("nan")
+    o_n, lse_n = _masked_prefill(
+        q, stale, perm, q_lens, kv_lens, d, dtype, custom_mask=flat, window_left=window
+    )
+    assert torch.equal(o_n.view(torch.int16), o_w.view(torch.int16))
+    assert torch.equal(lse_n.view(torch.int32), lse_w.view(torch.int32))
+    off = 0
+    for r, (ql, kv) in enumerate(zip(q_lens, kv_lens, strict=True)):
+        rows = slice(off, off + ql)
+        off += ql
+        o1, lse1 = _masked_prefill(
+            q[rows].contiguous(),
+            cache,
+            perm[int(indptr[r]) :],
+            ql,
+            [kv],
+            d,
+            dtype,
+            custom_mask=masks[r].flatten().cuda(),
+        )
+        assert torch.equal(o1.view(torch.int16), o[rows].view(torch.int16)), r
+        assert torch.equal(lse1.view(torch.int32), lse[rows].view(torch.int32)), r
+        pages = idx[int(indptr[r]) : int(indptr[r + 1])]
+        _assert_masked_reference(o[rows], q[rows], cache, pages, kv, masks[r])
+        _assert_masked_reference(o_w[rows], q[rows], cache, pages, kv, windowed[r])
+
+
+def test_cuda_graph_custom_mask_over_different_query_lengths_follows_replans():
+    """Speculative verify under use_cuda_graph=True with a draft length per request and a window: the first plan fixes the
+    query rows per request; later plans of any lengths up to them (a slot without rows among them) replan on host
+    tables with no device readback, and each replay has the eager bits of its batch and writes no row beyond it. A
+    request longer than the first plan's is refused."""
+    _skip_unless_key_mask()
+    d, dtype, B, width, window = 128, torch.bfloat16, 3, 4, 64
+    cache, perm, q = _graph_pool(d, dtype, B * width)
+    i32 = dict(dtype=torch.int32, device="cuda")
+    w = flashinfer.BatchPrefillWithPagedKVCacheWrapper(
+        _ws(),
+        "NHD",
+        use_cuda_graph=True,
+        qo_indptr_buf=torch.zeros(B + 1, **i32),
+        paged_kv_indptr_buf=torch.zeros(B + 1, **i32),
+        paged_kv_indices_buf=torch.zeros(_GRAPH_POOL, **i32),
+        paged_kv_last_page_len_buf=torch.zeros(B, **i32),
+        custom_mask_buf=torch.zeros(B * width * 4096, dtype=torch.uint8, device="cuda"),
+        mask_indptr_buf=torch.zeros(B + 1, **i32),
+        backend="auto",
+        batch_invariant=True,
+    )
+    out = torch.empty_like(q)
+    lse = torch.empty(B * width, H_Q, dtype=torch.float32, device="cuda")
+    steps = (
+        ([4, 4, 4], [300, 100, 129]),
+        ([4, 1, 3], [200, 64, 300]),
+        ([2, 0, 4], [8, 500, 77]),
+        ([1, 1, 1], [700, 129, 33]),
+    )
+
+    def tables(q_lens, kv_lens, seed):
+        qo = torch.tensor([0, *q_lens]).cumsum(0).to(torch.int32)
+        indptr, idx, last = (x.cpu() for x in _graph_tables(kv_lens, perm))
+        masks = [
+            _tree_masks(ql, [kv], seed=seed + r)[0]
+            for r, (ql, kv) in enumerate(zip(q_lens, kv_lens, strict=True))
+        ]
+        flat = torch.cat([m.flatten() for m in masks]).cuda()
+        return (qo, indptr, idx, last, H_Q, H_KV, d, _GRAPH_PAGE), flat
+
+    opts = dict(q_data_type=dtype, window_left=window, non_blocking=True)
+    args, flat = tables(*steps[0], seed=0)
+    w.plan(*args, custom_mask=flat, **opts)
+    graph = _capture(lambda: w.run(q, cache, out=out, lse=lse, return_lse=True))
+    staged = [tables(*step, seed=10 * i) for i, step in enumerate(steps)]
+    replays = []
+    torch.cuda.synchronize()
+    previous = torch.cuda.get_sync_debug_mode()
+    torch.cuda.set_sync_debug_mode("error")
+    try:
+        for args, flat in staged:
+            w.plan(*args, custom_mask=flat, **opts)
+            out.fill_(3.0)
+            lse.fill_(3.0)
+            graph.replay()
+            replays.append((out.clone(), lse.clone()))
+    finally:
+        torch.cuda.set_sync_debug_mode(previous)
+    torch.cuda.synchronize()
+    for (q_lens, kv_lens), (_args, flat), (o, l) in zip(
+        steps, staged, replays, strict=True
+    ):
+        total = sum(q_lens)
+        ref_o, ref_l = _masked_prefill(
+            q[:total].contiguous(),
+            cache,
+            perm,
+            q_lens,
+            kv_lens,
+            d,
+            dtype,
+            custom_mask=flat,
+            window_left=window,
+        )
+        assert torch.equal(o[:total].view(torch.int16), ref_o.view(torch.int16)), q_lens
+        assert torch.equal(l[:total].view(torch.int32), ref_l.view(torch.int32)), q_lens
+        assert bool((o[total:] == 3.0).all()) and bool((l[total:] == 3.0).all())
+    args, flat = tables([5, 1, 1], [300, 100, 129], seed=99)
+    with pytest.raises(BatchInvariantUnsupportedError, match="query rows per request"):
+        w.plan(*args, custom_mask=flat, **opts)
+
+
 @pytest.mark.parametrize("page, width", [(16, 4), (1, 2), (2, 2), (1, 4), (4, 4)])
 def test_cuda_graph_verify_with_a_custom_mask_follows_replans(page, width, monkeypatch):
     """Speculative verify under use_cuda_graph=True, as SGLang captures it: fixed request slots, one verify width,
@@ -1326,7 +1512,8 @@ def test_cuda_graph_verify_with_a_custom_mask_follows_replans(page, width, monke
                 kv,
                 masks[r],
             )
-    # the captured launch reads the mask of every plan: a plan without one is refused, as is another verify width
+    # the captured launch reads the mask of every plan: a plan without one is refused, as is a request longer than the
+    # first plan's
     with pytest.raises(BatchInvariantUnsupportedError):
         w.plan(*args, q_data_type=dtype)
     with pytest.raises(BatchInvariantUnsupportedError):
@@ -1600,7 +1787,7 @@ def test_auto_bits_equal_the_cudnn_fe_graph(kind, routing, real_routing, monkeyp
 @pytest.mark.parametrize(
     "case",
     [
-        "custom_mask",
+        "custom_mask_ragged",
         "nvfp4_kv_d256",
         "fp8_kv_d256",
         "fp8_q",
@@ -1635,13 +1822,20 @@ def test_outside_the_class_raises(case):
             q_data_type=dtype,
         )
         if (
-            case == "custom_mask"
-        ):  # over requests of different query lengths (THD queries)
-            kw["custom_mask"] = torch.ones(
-                4 * 4 + 2 * 20, dtype=torch.bool, device="cuda"
+            case == "custom_mask_ragged"
+        ):  # over ragged requests of different query lengths
+            w = flashinfer.BatchPrefillWithRaggedKVCacheWrapper(
+                _ws(), "NHD", backend="auto", batch_invariant=True
             )
-            qo, kv = torch.tensor([0, 4, 6], **i32), torch.tensor([0, 1, 3], **i32)
-            w.plan(qo, kv, torch.arange(3, **i32), torch.tensor([4, 4], **i32), **kw)
+            w.plan(
+                torch.tensor([0, 4, 6], **i32),
+                torch.tensor([0, 4, 24], **i32),
+                num_qo_heads=H_Q,
+                num_kv_heads=H_KV,
+                head_dim_qk=d,
+                q_data_type=dtype,
+                custom_mask=torch.ones(4 * 4 + 2 * 20, dtype=torch.bool, device="cuda"),
+            )
             return
         elif case == "nvfp4_kv_d256":
             kw["kv_data_type"] = torch.uint8
