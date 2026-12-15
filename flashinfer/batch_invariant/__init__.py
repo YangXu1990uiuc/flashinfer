@@ -38,11 +38,55 @@ class ClassInfo(NamedTuple):
     waived: tuple = ()
 
 
-def _mm_bf16_fingerprint(N: int, K: int, bias: bool = False) -> str:
-    from ..gemm.batch_invariant.schedule import chunks_for
-    from ..gemm.batch_invariant.spec import spec_fingerprint
+def _dist_version(name: str) -> str:
+    from importlib import metadata
 
-    return spec_fingerprint(K, "bf16", chunks_for(N, K), bias=bool(bias))
+    try:
+        return metadata.version(name)
+    except metadata.PackageNotFoundError:
+        return "none"
+
+
+def _cudnn_gemm_receipt(op: str, cls: str, tag: str, N: int, K: int, arch) -> str:
+    """The receipt of cuDNN's batch-invariant GEMM plan, which serves these classes:
+    ``gemm-cudnn-<tag>-sm<cc>-<digest>``. The digest covers the class, its numerical note and engine, the architecture,
+    the formats, the weight shape, the cuDNN-FE version and the CuTe DSL version it compiles with; M and the plan cuDNN
+    picks do not enter it (they do not change the bits). The rule of the cuDNN attention class's receipt."""
+    import hashlib
+
+    try:
+        import cudnn
+    except ImportError:
+        cudnn = None
+    if not hasattr(getattr(cudnn, "numerical_note", None), "BATCH_INVARIANT"):
+        from .support import unsupported
+
+        raise unsupported(
+            cls,
+            "a missing cuDNN-FE (or one without the BATCH_INVARIANT note)",
+            "nvidia-cudnn-frontend >= 1.34",
+        )
+    family = _mx_family(arch, op)
+    ident = "|".join(
+        (
+            cls,
+            "BATCH_INVARIANT",
+            "batch_invariant_gemm",
+            family,
+            tag,
+            f"N={int(N)}",
+            f"K={int(K)}",
+            f"cudnn-frontend {cudnn.__version__}",
+            f"nvidia-cutlass-dsl {_dist_version('nvidia-cutlass-dsl')}",
+        )
+    )
+    digest = hashlib.sha256(ident.encode()).hexdigest()[:16]
+    return f"gemm-cudnn-{tag}-{family.replace('_', '')}-{digest}"
+
+
+def _mm_bf16_fingerprint(N: int, K: int, bias: bool = False, arch=None) -> str:
+    tag = "bf16-bias" if bias else "bf16"
+    return _cudnn_gemm_receipt("mm_bf16", "gemm.bf16", tag, N, K, arch)
 
 
 def _fp8_fmt(dtype: Union[torch.dtype, str]) -> str:
@@ -76,13 +120,14 @@ def _out_fmt(dtype: Union[torch.dtype, str], op: str = "bmm_fp8") -> str:
 
 
 def _bmm_fp8_fingerprint(
-    N: int, K: int, dtype: Union[torch.dtype, str], out_dtype: Union[torch.dtype, str]
+    N: int,
+    K: int,
+    dtype: Union[torch.dtype, str],
+    out_dtype: Union[torch.dtype, str],
+    arch=None,
 ) -> str:
-    from ..gemm.batch_invariant.schedule import chunks_for
-    from ..gemm.batch_invariant.spec import spec_fingerprint
-
-    fmt = _fp8_fmt(dtype)
-    return spec_fingerprint(K, _out_fmt(out_dtype), chunks_for(N, K, fmt), fmt)
+    tag = f"{_fp8_fmt(dtype)}-{_out_fmt(out_dtype)}"
+    return _cudnn_gemm_receipt("bmm_fp8", "gemm.fp8", tag, N, K, arch)
 
 
 def _gemm_fp8_nt_groupwise_fingerprint(
@@ -216,7 +261,7 @@ def _mx_family(arch, op: str = "mm_mxfp8") -> str:
         if not torch.cuda.is_available():
             raise ValueError(
                 f"fingerprint({op!r}) needs arch= (an architecture family 'sm_100' / 'sm_103' / 'sm_107', a compute "
-                "capability or a device) when no CUDA device is available: the block-scaled class is the architecture's"
+                "capability or a device) when no CUDA device is available: the class is the architecture's"
             )
         arch = torch.device("cuda", torch.cuda.current_device())
     if isinstance(arch, torch.device):
@@ -235,13 +280,8 @@ def _mx_family(arch, op: str = "mm_mxfp8") -> str:
 def _mm_mxfp8_fingerprint(
     N: int, K: int, out_dtype: Union[torch.dtype, str], arch=None
 ) -> str:
-    from ..gemm.batch_invariant.schedule import chunks_for, mx_class_for
-    from ..gemm.batch_invariant.spec import spec_fingerprint
-
-    fmt = mx_class_for("mxfp8", _mx_family(arch))
-    return spec_fingerprint(
-        K, _out_fmt(out_dtype, "mm_mxfp8"), chunks_for(N, K, fmt), fmt
-    )
+    tag = f"mxfp8-{_out_fmt(out_dtype, 'mm_mxfp8')}"
+    return _cudnn_gemm_receipt("mm_mxfp8", "gemm.mxfp8", tag, N, K, arch)
 
 
 def _mm_fp4_fingerprint(
@@ -251,23 +291,19 @@ def _mm_fp4_fingerprint(
     use_nvfp4: bool = True,
     arch=None,
 ) -> str:
-    from ..gemm.batch_invariant.schedule import chunks_for, fp4_class_for, mx_class_for
-    from ..gemm.batch_invariant.spec import spec_fingerprint
-
-    family = _mx_family(arch, "mm_fp4")
-    fmt = fp4_class_for(N, K, family) if use_nvfp4 else mx_class_for("mxfp4", family)
-    return spec_fingerprint(
-        K, _out_fmt(out_dtype, "mm_fp4"), chunks_for(N, K, fmt), fmt
-    )
+    fmt = "nvfp4" if use_nvfp4 else "mxfp4"
+    tag = f"{fmt}-{_out_fmt(out_dtype, 'mm_fp4')}"
+    return _cudnn_gemm_receipt("mm_fp4", "gemm.fp4", tag, N, K, arch)
 
 
 def _mm_mxfp4w8a_fingerprint(
     N: int, K: int, out_dtype: Union[torch.dtype, str], arch=None
 ) -> str:
-    from ..gemm.batch_invariant.schedule import chunks_for, mx_class_for
-    from ..gemm.batch_invariant.spec import k_granule, spec_fingerprint
+    from ..gemm.batch_invariant.schedule import mx_class_for
+    from ..gemm.batch_invariant.spec import k_granule
 
-    fmt = mx_class_for("mxfp4w8a", _mx_family(arch, "mm_mxfp8_mxfp4"))
+    family = _mx_family(arch, "mm_mxfp8_mxfp4")
+    fmt = mx_class_for("mxfp4w8a", family)
     if N <= 0 or K <= 0:
         raise ValueError(
             f"fingerprint('mm_mxfp8_mxfp4'): N {N} and K {K} must be positive"
@@ -281,9 +317,8 @@ def _mm_mxfp4w8a_fingerprint(
         raise ValueError(
             f"fingerprint('mm_mxfp8_mxfp4'): N {N} must be a multiple of 8"
         )
-    return spec_fingerprint(
-        K, _out_fmt(out_dtype, "mm_mxfp8_mxfp4"), chunks_for(N, K, fmt), fmt
-    )
+    tag = f"mxfp4w8a-{_out_fmt(out_dtype, 'mm_mxfp8_mxfp4')}"
+    return _cudnn_gemm_receipt("mm_mxfp8_mxfp4", "gemm.mxfp4w8a", tag, N, K, family)
 
 
 def _moe_class_terms(
@@ -959,11 +994,18 @@ CLASSES: Dict[str, ClassInfo] = {
         )
         for kind in ("w4a16", "w8a16_e4m3", "w8a16_e5m2")
     },
-    "mm_bf16": ClassInfo("gemm.bf16", ("N", "K"), _mm_bf16_fingerprint, ("bias",)),
-    # the fp8 input dtype is a dimension: e4m3 and e5m2 are two classes (gemm.e4m3.*, gemm.e5m2.*) of one API; the output
-    # dtype (bf16 / fp16) is the chain's conversion; the batch is not a dimension (every element is one launch of the class)
+    # mm_bf16, bmm_fp8, mm_mxfp8, mm_fp4 and mm_mxfp8_mxfp4 run cuDNN's batch-invariant plan: their receipt is
+    # cuDNN's (`_cudnn_gemm_receipt`), named per architecture (`arch` defaults to the current CUDA device's)
+    "mm_bf16": ClassInfo(
+        "gemm.bf16", ("N", "K"), _mm_bf16_fingerprint, ("bias", "arch")
+    ),
+    # the fp8 input dtype is a dimension (e4m3 and e5m2 are two classes of one API); the output dtype (bf16 / fp16) is
+    # the chain's conversion; the batch is not a dimension
     "bmm_fp8": ClassInfo(
-        "gemm.fp8", ("N", "K", "dtype", "out_dtype"), _bmm_fp8_fingerprint
+        "gemm.fp8",
+        ("N", "K", "dtype", "out_dtype"),
+        _bmm_fp8_fingerprint,
+        ("arch",),
     ),
     # the block-scale fp8 class (DeepSeek-style 1x128 / 128x128 fp32 scales applied once per 128-element K block): K and the
     # output dtype are its dimensions (N enters neither the fold nor a chunk rule: the class has no split variant)

@@ -19,7 +19,11 @@ With `batch_invariant=True` an output's bits depend on the input values and the 
 
 Each class has one fixed dataflow, named and hashed into a **fingerprint**; `flashinfer.batch_invariant.fingerprint(op,
 **dims)` returns it. The reproducibility scope includes the fingerprint, FlashInfer version and GPU architecture.
-For the cuDNN-backed standalone GEMMs it also includes the cuDNN Frontend build and its CuTe DSL compiler version.
+`mm_bf16`, `bmm_fp8`, `mm_mxfp8`, `mm_fp4` and `mm_mxfp8_mxfp4` run cuDNN's batch-invariant plan, so their fingerprint is
+cuDNN's receipt, `gemm-cudnn-<formats>-sm<cc>-<digest>` (the rule of the cuDNN attention class): the digest covers the
+weight shape, the formats, the architecture, the cuDNN Frontend version and its CuTe DSL compiler version. The class
+names the table gives for these five operators are the specification cuDNN's kernels were ported from; the receipt
+names the plan.
 Bitwise equality is the acceptance criterion of every test of the mode (`tests/gemm/test_batch_invariant_mm_bf16.py`, `tests/gemm/test_batch_invariant_bmm_fp8.py`, `tests/gemm/test_batch_invariant_gemm_fp8_blockscale.py`, `tests/gemm/test_batch_invariant_mm_mxfp8.py`, `tests/gemm/test_batch_invariant_mm_fp4.py`,
 `tests/gemm/test_batch_invariant_mm_mxfp8_mxfp4.py`, `tests/moe/test_unified_moe_batch_invariant.py`,
 `tests/attention/test_batch_invariant_attention.py`, `tests/attention/test_batch_invariant_attention_lowbit_kv.py`,
@@ -132,7 +136,7 @@ per-tensor scales needs another wrapper (`tests/attention/test_batch_invariant_a
 ## The dispatcher and the launch grid
 
 For `mm_bf16`, `bmm_fp8`, `mm_mxfp8`, `mm_fp4` and `mm_mxfp8_mxfp4`, FlashInfer requests the `BATCH_INVARIANT`
-numerical note from cuDNN Frontend 1.35.0 or newer when `batch_invariant=True`.
+numerical note from cuDNN Frontend (1.34.0 or newer) when `batch_invariant=True`.
 cuDNN owns plan selection for both rollout and training forward. The required
 Frontend build must support the requested operand and scale formats on the input device.
 Its CuTe DSL implementation requires `nvidia-cutlass-dsl>=4.8.0`.
@@ -188,7 +192,8 @@ its MMA operands. The MXFP8, FP4 and mixed MX suites compare rows bit for bit at
 the public API. The grouped MoE suites compare swapped and grouped records in
 `test_swapped_records_equal_the_grouped_records`. The MXFP8 and mixed MXFP4 × MXFP8 MoE suites also compare their swapped
 bodies with the dense instruction class per expert. The groupwise FP8 suite checks promotion against correctly
-rounded scalar FMA on exact 128-element block products in both scale layouts.
+rounded scalar FMA on device-computed 128-element block partials in both scale layouts; it does not
+verify the block products themselves.
 
 The fp4 MoE classes (`moe.nvfp4.<act>`, `moe.nvfp4.<act>.static`, `moe.mxfp4.<act>`) stand on a fourth hardware hypothesis
 for the activations whose chain contains an exponential or a division (SwiGLU and its variants, GeGLU, GeGLUTanh, SiTU, SiLU,

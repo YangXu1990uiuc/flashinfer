@@ -260,8 +260,8 @@ def test_fingerprint_is_a_function_of_k_and_the_output_format():
     }
     assert len(distinct) == 4
     assert f != bi.fingerprint(
-        "bmm_fp8", N=7168, K=7168, dtype=E4, out_dtype=torch.bfloat16
-    ), "the block fold is a different class from the per-tensor fold"
+        "bmm_fp8", N=7168, K=7168, dtype=E4, out_dtype=torch.bfloat16, arch="sm_100"
+    ), "the block fold is a different class from the per-tensor class"
     assert spec_fingerprint(7168, "bf16", 1, FMT) == f
     assert bi.class_name("gemm_fp8_nt_groupwise") == "gemm.e4m3.kblock128"
     with pytest.raises(TypeError):
@@ -355,6 +355,21 @@ def test_dispatcher_picks_are_members_of_the_space(family, sm_count):
 def test_tactic_encoding_round_trips():
     for k in RECORDS:
         assert tuning.knobs_from_tactic(tuning.knobs_to_tactic(k)) == k
+
+
+def test_saved_tactic_key_is_unchanged():
+    """A tactic saved before the other GEMM classes moved to cuDNN still matches: the runner's class name and extras."""
+    runner = tuning._runner(148, "sm100", "K")
+    assert type(runner).__name__ == "BatchInvariantGemmRunner"
+    assert runner.get_cache_key_extras([]) == (
+        "gemm_fp8_nt_groupwise",
+        "e4m3_bs",
+        "k",
+        1,
+        148,
+        "sm100",
+        "K",
+    )
 
 
 def test_flag_bypasses_the_operator_backend_selection():

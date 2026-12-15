@@ -59,9 +59,9 @@ _ALIGN = 8  # bf16 / fp16 elements per 16 bytes
 _ALIGN_FP8 = 16  # fp8 elements per 16 bytes
 _SF_BLOCK = 32  # elements per UE8M0 block scale of the MXFP8 classes: K is a whole number of blocks
 _ALIGN_BYTES = 16  # the operand base alignment the kernels assume (TMA)
-#: The e2m1 weight's base alignment in the SM100 / SM103 mixed class, whose TMA reads it through the unpacking format
-#: (``CU_TENSOR_MAP_DATA_TYPE_16U4_ALIGN16B``: ``cuTensorMapEncodeTiled`` requires a 32-byte-aligned global address; at
-#: 16 mod 32 the B200 faults with ``misaligned address``). The SM107 class reads the packed weight: 16 bytes.
+#: The e2m1 weight's base alignment in the SM100 / SM103 mixed class: cuDNN's kernel reads it through the TMA unpacking
+#: format, which needs a 32-byte-aligned global address, and its plan rejects other addresses at execute
+#: (``cudnn/gemm/batch_invariant/engine.py``). Checked here so the error is the mode's. SM107 reads it packed: 16 bytes.
 _UNPACKED_E2M1_ALIGN_BYTES = 32
 _PACKED_FP4_DTYPES = (torch.uint8, getattr(torch, "float4_e2m1fn_x2", None))
 FP8_FMT_OF_DTYPE = {torch.float8_e4m3fn: "e4m3", torch.float8_e5m2: "e5m2"}
@@ -421,7 +421,8 @@ def _check_plan_options(cls, config, chunks, n, k, fmt):
         raise unsupported(
             cls,
             f"chunks = {chunks}",
-            "the cuDNN batch-invariant chunk count for this weight shape",
+            "chunks omitted, or the pre-cuDNN value chunks_for(N, K) (a compatibility "
+            "check; cuDNN's plan chooses its own split)",
         )
 
 

@@ -146,7 +146,7 @@ TUNING_CONFIG_FP8BS_K = TuningConfig(
 )
 
 
-class BatchInvariantFp8BlockscaleRunner(TunableRunner):
+class BatchInvariantGemmRunner(TunableRunner):
     """The block-scale fp8 class as one autotuner runner: fixed scale layout and part (SM count and architecture family);
     the tactics are the top configurations of the dispatcher's heuristic for the profiled shape. Any tactic computes the
     class, so a cached tactic from another bucket or another process is as correct as the default; one the kernel cannot
@@ -167,7 +167,16 @@ class BatchInvariantFp8BlockscaleRunner(TunableRunner):
         return a.shape[0], b.shape[0], a.shape[1]
 
     def get_cache_key_extras(self, inputs: List[torch.Tensor]) -> tuple:
-        return ("gemm_fp8_nt_groupwise", self.sm_count, self.family, self.scale_mode)
+        # The class name and these fields are main's persisted tactic key: keep them.
+        return (
+            "gemm_fp8_nt_groupwise",
+            FP8_BLOCKSCALE_FMTS[0],
+            "k",
+            1,
+            self.sm_count,
+            self.family,
+            self.scale_mode,
+        )
 
     def get_valid_tactics(
         self, inputs: List[torch.Tensor], profile: OptimizationProfile
@@ -236,10 +245,8 @@ class BatchInvariantFp8BlockscaleRunner(TunableRunner):
 
 
 @functools.cache
-def _runner(
-    sm_count: int, family: str, scale_mode: str
-) -> BatchInvariantFp8BlockscaleRunner:
-    return BatchInvariantFp8BlockscaleRunner(sm_count, family, scale_mode)
+def _runner(sm_count: int, family: str, scale_mode: str) -> BatchInvariantGemmRunner:
+    return BatchInvariantGemmRunner(sm_count, family, scale_mode)
 
 
 def _pick_fp8bs(
@@ -260,7 +267,7 @@ def _pick_fp8bs(
         )
         assert chosen is runner
         return runner.config_for(inputs, tactic)
-    M, N, K = BatchInvariantFp8BlockscaleRunner._shape(inputs)
+    M, N, K = BatchInvariantGemmRunner._shape(inputs)
     return default_config(M, N, K, 1, "k", sm_count, family, FP8_BLOCKSCALE_FMTS[0])
 
 
@@ -269,7 +276,7 @@ def _require_auto(cls, backend):
         raise unsupported(
             cls,
             f"backend={backend!r} together with batch_invariant=True",
-            'backend="auto" for cuDNN batch-invariant plan selection',
+            'backend="auto": the batch-invariant class selects its own kernel',
         )
 
 
