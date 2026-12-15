@@ -119,3 +119,33 @@ def test_default_architecture_is_the_current_device(cudnn_fe):
             bi.BatchInvariantUnsupportedError, match="not a part of the mode"
         ):
             bi.fingerprint("mm_bf16", N=4096, K=4096)
+
+
+def test_unindexed_device_is_the_current_device(monkeypatch):
+    # compute_capability is cached per torch.device, so a bare "cuda" must not reuse
+    # the capability of whichever device was current at the first call.
+    from flashinfer.batch_invariant import support
+
+    seen = []
+
+    def cc(device):
+        seen.append(device)
+        return (10, 3) if device.index == 1 else (10, 0)
+
+    monkeypatch.setattr(support, "compute_capability", cc)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 1)
+    assert bi._mx_family(torch.device("cuda"), "mm_bf16") == "sm_103"
+    assert seen == [torch.device("cuda", 1)]
+
+
+def test_batch_invariant_graph_configures_the_compiled_cache(monkeypatch):
+    # A process whose first cuDNN GEMM is batch-invariant builds handle-less graphs,
+    # so it never reaches _get_cudnn_handle, which configures the cache otherwise.
+    from flashinfer.gemm import gemm_base
+
+    calls = []
+    monkeypatch.setattr(
+        gemm_base, "_configure_cudnn_compiled_cache", lambda: calls.append(1)
+    )
+    assert gemm_base._cudnn_graph_handle(torch.device("cuda", 0), True) is None
+    assert calls == [1]

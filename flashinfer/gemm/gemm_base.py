@@ -7001,6 +7001,8 @@ def _cudnn_graph_handle(device, batch_invariant):
     # The batch-invariant engine runs on the caller's current stream on its build
     # device. A handle-less graph avoids sharing a mutable handle across callers.
     if batch_invariant:
+        # _get_cudnn_handle would configure this; a BI-first process never calls it.
+        _configure_cudnn_compiled_cache()
         return None
     return _get_cudnn_handle(device, torch.cuda.current_stream(device))
 

@@ -267,6 +267,9 @@ def _mx_family(arch, op: str = "mm_mxfp8") -> str:
     if isinstance(arch, torch.device):
         from .support import compute_capability
 
+        if arch.type == "cuda" and arch.index is None:
+            # compute_capability is cached per device object; bare "cuda" means the current device.
+            arch = torch.device("cuda", torch.cuda.current_device())
         return family_of(compute_capability(arch))
     if isinstance(arch, str):
         if arch not in PART_TABLE:
