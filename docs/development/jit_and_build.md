@@ -119,6 +119,13 @@ The fused KDA decode and DSV4 HCA decode runtimes build their kernel name and
 compile closure through the same helper the export uses (`_kernel_spec_args`,
 `_hca_kernel_spec_args`), so a registered form and the runtime lookup cannot
 drift apart; HCA bakes the 2-CTA occupancy, so it ships for 148-SM parts only.
+The Blackwell chunked GDN prefill (`gdn_kernels/gdn_prefill_aot.py`) ships
+sm100a, sm103a, sm107a and sm110a: vLLM's warmup and serving forms (indexed
+state pool with and without write rows and checkpoints, plus the packed fp32
+call) per (key heads, value heads) of the listed models and TP sizes. Its SM
+count is a launch argument, and every call compiles from fake tensors through
+`_prefill_spec_args`, the closure the export uses. The context-parallel route
+(`gdn_delta_rule_dsl_*`) is not shipped yet.
 
 ### Source-key coverage
 
