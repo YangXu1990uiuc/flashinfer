@@ -29,6 +29,8 @@ import cutlass.cute as cute
 import torch
 from cutlass import Float32, Int32, Int64
 
+from ...jit.cute_dsl_core import build_and_load_cute_dsl_kernel
+
 from ..utils import (
     COPY_BITS,
     get_fp8_max,
@@ -942,19 +944,27 @@ def _get_compiled_fused_add_rmsnorm_kernel(
 
     stream_fake = cute.runtime.make_fake_stream(use_tvm_ffi_env_stream=True)
 
-    compiled_kernel = cute.compile(
-        kernel_obj,
-        x_fake,
-        r_fake,
-        w_fake,
-        Int64(1),
-        Float32(1e-6),
-        enable_pdl,
-        stream_fake,
-        options="--enable-tvm-ffi",
+    # Disk-cached so a new process reloads the kernel instead of recompiling.
+    kernel_name = (
+        f"{dtype_str}_h{H}_wb{float(weight_bias).hex()}_pdl{int(enable_pdl)}"
+        f"_sm{sm_version}_c{int(contiguous)}"
     )
-
-    return compiled_kernel
+    return build_and_load_cute_dsl_kernel(
+        "fused_add_rmsnorm",
+        kernel_name,
+        lambda: cute.compile(
+            kernel_obj,
+            x_fake,
+            r_fake,
+            w_fake,
+            Int64(1),
+            Float32(1e-6),
+            enable_pdl,
+            stream_fake,
+            options="--enable-tvm-ffi",
+        ),
+        extra_key_files=(__file__,),
+    )
 
 
 @functools.cache
